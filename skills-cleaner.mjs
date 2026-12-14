@@ -4,6 +4,8 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import readline from "node:readline/promises";
+import { fileURLToPath } from "node:url";
 
 export const CANONICAL_STORE_RELS = [
   ".agents/skills",
@@ -432,6 +434,9 @@ export function scanUsage(
     cutoffMs = 0,
     maxLogBytes = 300 * 1024 * 1024,
     noLogs = false,
+    // ponytail: heuristic threshold to drop bulk-audit sessions (e.g. /checkup reading every SKILL.md);
+    // increase or pass Infinity if a workflow legitimately reads >15 distinct skills in one session.
+    bulkReadThreshold = 15,
   } = {},
 ) {
   const usageByRealDir = new Map();
@@ -467,17 +472,30 @@ export function scanUsage(
     addAlias(skill.dirName, skill.realDir);
   }
 
-  function recordHit(realDir, tsMs, source) {
-    const entry = usageByRealDir.get(realDir);
-    if (!entry) return;
-    entry.count += 1;
-    if (entry.lastUsedMs === null || tsMs > entry.lastUsedMs) {
-      entry.lastUsedMs = tsMs;
+  function mergeHit(targetMap, realDir, tsMs, source) {
+    if (!usageByRealDir.has(realDir)) return;
+    let entry = targetMap.get(realDir);
+    if (!entry) {
+      entry = { lastUsedMs: tsMs, count: 0, source };
+      targetMap.set(realDir, entry);
     }
-    sourcesByRealDir.get(realDir).add(source);
+    entry.count += 1;
+    if (tsMs > entry.lastUsedMs) entry.lastUsedMs = tsMs;
   }
 
-  function matchPathsInText(text, tsMs, source) {
+  function flushHits(hitMap) {
+    for (const [realDir, hit] of hitMap) {
+      const entry = usageByRealDir.get(realDir);
+      if (!entry) continue;
+      entry.count += hit.count;
+      if (entry.lastUsedMs === null || hit.lastUsedMs > entry.lastUsedMs) {
+        entry.lastUsedMs = hit.lastUsedMs;
+      }
+      sourcesByRealDir.get(realDir).add(hit.source);
+    }
+  }
+
+  function matchPathsInText(text, tsMs, source, targetMap) {
     if (!text || !text.includes("SKILL.md")) return;
     const normalized = normPath(text);
     const matched = new Set();
@@ -500,11 +518,11 @@ export function scanUsage(
       }
     }
     for (const realDir of matched) {
-      recordHit(realDir, tsMs, source);
+      mergeHit(targetMap, realDir, tsMs, source);
     }
   }
 
-  function matchAlias(rawName, tsMs, source) {
+  function matchAlias(rawName, tsMs, source, targetMap) {
     if (!rawName) return;
     const clean = rawName.trim().toLowerCase();
     const candidates = [clean];
@@ -517,24 +535,24 @@ export function scanUsage(
       }
     }
     for (const realDir of hitDirs) {
-      recordHit(realDir, tsMs, source);
+      mergeHit(targetMap, realDir, tsMs, source);
     }
   }
 
-  function matchUserMentions(text, tsMs, source, { allowLeadingSlash = false } = {}) {
+  function matchUserMentions(text, tsMs, source, targetMap, { allowLeadingSlash = false } = {}) {
     if (!text) return;
     for (const m of text.matchAll(/\$([A-Za-z][A-Za-z0-9_.:-]{1,80})/g)) {
-      matchAlias(m[1], tsMs, source);
+      matchAlias(m[1], tsMs, source, targetMap);
     }
     for (const m of text.matchAll(/\/skill:([A-Za-z][A-Za-z0-9_.:-]{1,80})/gi)) {
-      matchAlias(m[1], tsMs, source);
+      matchAlias(m[1], tsMs, source, targetMap);
     }
     for (const m of text.matchAll(/\b(?:use|using|load|invoke)\s+`?\$?([A-Za-z][A-Za-z0-9_.:-]{1,80})`?\s+skill\b/gi)) {
-      matchAlias(m[1], tsMs, source);
+      matchAlias(m[1], tsMs, source, targetMap);
     }
     if (allowLeadingSlash) {
       const slash = /^\s*\/([A-Za-z][A-Za-z0-9_.:-]{1,80})(?:\s|$)/.exec(text);
-      if (slash) matchAlias(slash[1], tsMs, source);
+      if (slash) matchAlias(slash[1], tsMs, source, targetMap);
     }
   }
 
@@ -578,6 +596,9 @@ export function scanUsage(
     consumedBytes += logFile.size;
     logFilesScanned += 1;
 
+    const explicitHits = new Map();
+    const pathReadHits = new Map();
+
     const lines = raw.split(/\r?\n/);
     for (const line of lines) {
       if (!line) continue;
@@ -606,24 +627,24 @@ export function scanUsage(
       if (logFile.source === "codex") {
         // ~/.codex/history.jsonl
         if (typeof rec.session_id === "string" && typeof rec.text === "string" && typeof rec.ts === "number") {
-          matchUserMentions(rec.text, tsMs, "codex");
+          matchUserMentions(rec.text, tsMs, "codex", explicitHits);
           continue;
         }
         const payload = rec.payload;
         if (!payload || typeof payload !== "object") continue;
         if (rec.type === "response_item" && payload.type === "function_call") {
           const argText = typeof payload.arguments === "string" ? payload.arguments : JSON.stringify(payload.arguments ?? "");
-          matchPathsInText(argText, tsMs, "codex");
+          matchPathsInText(argText, tsMs, "codex", pathReadHits);
         } else if (
           (rec.type === "event_msg" && payload.type === "user_message") ||
           (rec.type === "response_item" && payload.type === "message" && payload.role === "user")
         ) {
-          matchUserMentions(extractStrings(payload).join("\n"), tsMs, "codex");
+          matchUserMentions(extractStrings(payload).join("\n"), tsMs, "codex", explicitHits);
         }
       } else if (logFile.source === "claude") {
         // ~/.claude/history.jsonl
         if (typeof rec.display === "string" && typeof rec.timestamp === "number") {
-          matchUserMentions(rec.display, tsMs, "claude", { allowLeadingSlash: true });
+          matchUserMentions(rec.display, tsMs, "claude", explicitHits, { allowLeadingSlash: true });
           continue;
         }
         if (rec.type === "system") continue;
@@ -636,17 +657,17 @@ export function scanUsage(
             if (block.type === "tool_use") {
               const inp = block.input ?? {};
               if (block.name === "Skill") {
-                matchAlias(inp.skill, tsMs, "claude");
+                matchAlias(inp.skill, tsMs, "claude", explicitHits);
               } else if (block.name === "Read" || block.name === "Bash" || block.name === "read" || block.name === "bash") {
                 const text = [inp.file_path, inp.path, inp.command].filter((v) => typeof v === "string").join("\n");
-                matchPathsInText(text, tsMs, "claude");
+                matchPathsInText(text, tsMs, "claude", pathReadHits);
               }
             } else if (msg.role === "user" && block.type === "text" && typeof block.text === "string") {
-              matchUserMentions(block.text, tsMs, "claude", { allowLeadingSlash: true });
+              matchUserMentions(block.text, tsMs, "claude", explicitHits, { allowLeadingSlash: true });
             }
           }
         } else if (msg.role === "user" && typeof content === "string") {
-          matchUserMentions(content, tsMs, "claude", { allowLeadingSlash: true });
+          matchUserMentions(content, tsMs, "claude", explicitHits, { allowLeadingSlash: true });
         }
       } else if (logFile.source === "pi") {
         if (rec.type !== "message") continue;
@@ -660,16 +681,21 @@ export function scanUsage(
               const args = block.arguments ?? {};
               if (block.name === "read" || block.name === "bash") {
                 const text = [args.path, args.command].filter((v) => typeof v === "string").join("\n");
-                matchPathsInText(text, tsMs, "pi");
+                matchPathsInText(text, tsMs, "pi", pathReadHits);
               }
             } else if (msg.role === "user" && block.type === "text" && typeof block.text === "string") {
-              matchUserMentions(block.text, tsMs, "pi");
+              matchUserMentions(block.text, tsMs, "pi", explicitHits);
             }
           }
         } else if (msg.role === "user" && typeof content === "string") {
-          matchUserMentions(content, tsMs, "pi");
+          matchUserMentions(content, tsMs, "pi", explicitHits);
         }
       }
+    }
+
+    flushHits(explicitHits);
+    if (pathReadHits.size < bulkReadThreshold) {
+      flushHits(pathReadHits);
     }
   }
 
@@ -1018,4 +1044,525 @@ export function pruneCandidates(
     removedLockKeys,
     warnings,
   };
+}
+
+const VERSION = "0.1.0";
+
+const HELP_TEXT = `skills-cleaner v${VERSION}
+Audit and prune unused, duplicate, or broken AI agent skills across all agent skill folders.
+
+Usage:
+  ./skills-cleaner.sh [options]      (macOS / Linux / Git Bash)
+  skills-cleaner.cmd [options]       (Windows CMD / PowerShell)
+  node skills-cleaner.mjs [options]  (cross-platform)
+
+Criteria (default: --unused 30 --broken):
+  --unused <days>      Flag skills unused for more than N days (0 to disable)
+  --duplicates         Flag redundant duplicate copies (keeps canonical copy)
+  --broken             Flag dangling symlinks / junctions across agent folders
+  --long-desc [chars]  Flag descriptions longer than N chars (default: 200)
+  --name <glob>        Only consider skills matching glob (repeatable)
+  --keep <glob>        Never flag/delete skills matching glob (repeatable)
+  --agent <name>       Scope to agent(s), e.g. claude,codex,pi (repeatable)
+  --root <dir>         Include an extra skill root folder (repeatable)
+  --no-logs            Skip agent session logs (use lockfile/mtime dates only)
+  --max-log-mb <mb>    Max session log volume to scan in MB (default: 300)
+  --all                Also list kept skills in output
+
+Actions (safe dry-run by default):
+  --delete             Remove matched candidates across all agent folders
+  --trash              With --delete, move skill folders to OS Trash / Recycle Bin
+  -i, --interactive    With --delete, pick which listed candidates to remove
+  -y, --yes            Skip confirmation prompt when using --delete
+  --json               Output machine-readable JSON
+  -h, --help           Show this help
+  -v, --version        Show version
+
+Examples:
+  ./skills-cleaner.sh                              # dry-run: unused >30d & broken links
+  ./skills-cleaner.sh --unused 60 --duplicates     # list stale (>60d) + duplicates
+  ./skills-cleaner.sh --broken --delete --yes      # clean dangling symlinks only
+  ./skills-cleaner.sh --unused 30 --delete --trash -i
+  ./skills-cleaner.sh --agent claude --name "marketing-*" --delete
+`;
+
+export function parseArgs(argv) {
+  const opts = {
+    unusedDays: null,
+    duplicates: false,
+    broken: false,
+    longDescChars: null,
+    namePatterns: [],
+    keepPatterns: [],
+    agentFilter: [],
+    extraRoots: [],
+    noLogs: false,
+    maxLogMb: 300,
+    all: false,
+    delete: false,
+    trash: false,
+    interactive: false,
+    yes: false,
+    json: false,
+    help: false,
+    version: false,
+  };
+
+  let explicitUnused = false;
+  let explicitOtherCriterion = false;
+
+  const nextValue = (args, idx, flag) => {
+    const val = args[idx + 1];
+    if (val === undefined || val.startsWith("-")) {
+      throw new Error(`Missing value for ${flag}`);
+    }
+    return val;
+  };
+
+  // Expand --flag=value into ["--flag", "value"]
+  const expanded = [];
+  for (const arg of argv) {
+    if (arg.startsWith("--") && arg.includes("=")) {
+      const eq = arg.indexOf("=");
+      expanded.push(arg.slice(0, eq), arg.slice(eq + 1));
+    } else {
+      expanded.push(arg);
+    }
+  }
+
+  for (let i = 0; i < expanded.length; i++) {
+    const arg = expanded[i];
+    switch (arg) {
+      case "-h":
+      case "--help":
+        opts.help = true;
+        break;
+      case "-v":
+      case "--version":
+        opts.version = true;
+        break;
+      case "--unused": {
+        const raw = nextValue(expanded, i, arg);
+        i++;
+        const n = Number(raw);
+        if (!Number.isFinite(n) || n < 0) throw new Error(`Invalid number for --unused: ${raw}`);
+        opts.unusedDays = n;
+        explicitUnused = true;
+        break;
+      }
+      case "--duplicates":
+        opts.duplicates = true;
+        explicitOtherCriterion = true;
+        break;
+      case "--broken":
+        opts.broken = true;
+        explicitOtherCriterion = true;
+        break;
+      case "--long-desc": {
+        const maybe = expanded[i + 1];
+        if (maybe !== undefined && /^\d+$/.test(maybe)) {
+          opts.longDescChars = Number(maybe);
+          i++;
+        } else {
+          opts.longDescChars = 200;
+        }
+        explicitOtherCriterion = true;
+        break;
+      }
+      case "--name": {
+        const val = nextValue(expanded, i, arg);
+        i++;
+        opts.namePatterns.push(val);
+        explicitOtherCriterion = true;
+        break;
+      }
+      case "--keep": {
+        const val = nextValue(expanded, i, arg);
+        i++;
+        opts.keepPatterns.push(val);
+        break;
+      }
+      case "--agent": {
+        const val = nextValue(expanded, i, arg);
+        i++;
+        for (const part of val.split(",")) {
+          if (part.trim()) opts.agentFilter.push(part.trim().toLowerCase());
+        }
+        break;
+      }
+      case "--root": {
+        const val = nextValue(expanded, i, arg);
+        i++;
+        opts.extraRoots.push(val);
+        break;
+      }
+      case "--no-logs":
+        opts.noLogs = true;
+        break;
+      case "--max-log-mb": {
+        const raw = nextValue(expanded, i, arg);
+        i++;
+        const n = Number(raw);
+        if (!Number.isFinite(n) || n <= 0) throw new Error(`Invalid number for --max-log-mb: ${raw}`);
+        opts.maxLogMb = n;
+        break;
+      }
+      case "--all":
+        opts.all = true;
+        break;
+      case "--delete":
+        opts.delete = true;
+        break;
+      case "--trash":
+        opts.trash = true;
+        break;
+      case "-i":
+      case "--interactive":
+        opts.interactive = true;
+        break;
+      case "-y":
+      case "--yes":
+        opts.yes = true;
+        break;
+      case "--json":
+        opts.json = true;
+        break;
+      default:
+        throw new Error(`Unknown option: ${arg}`);
+    }
+  }
+
+  if (!explicitUnused && !explicitOtherCriterion) {
+    opts.unusedDays = 30;
+    opts.broken = true;
+  } else if (!explicitUnused) {
+    opts.unusedDays = 0;
+  }
+
+  return opts;
+}
+
+function formatBytes(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatDate(ms) {
+  if (ms === null || ms === undefined) return "never";
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+function padRight(str, width) {
+  return str.length >= width ? str : str + " ".repeat(width - str.length);
+}
+
+function padLeft(str, width) {
+  return str.length >= width ? str : " ".repeat(width - str.length) + str;
+}
+
+export function formatTable({
+  mode,
+  inventory,
+  logFilesScanned,
+  candidates,
+  kept,
+  usageByRealDir,
+  opts,
+}) {
+  const lines = [];
+  const headerBits = [
+    `${inventory.skills.length} skills`,
+    `${inventory.roots.length} folders`,
+    opts.noLogs ? "logs skipped" : `${logFilesScanned} log files`,
+  ];
+  lines.push(`skills-cleaner (${mode}) — scanned ${headerBits.join(", ")}`);
+  lines.push("");
+
+  if (candidates.length === 0) {
+    lines.push("No skills matched removal criteria.");
+  } else {
+    const locationLabel = (c) => {
+      if (c.kind === "broken-link") return c.brokenLink.agent;
+      const s = c.skill;
+      if (s.scope === "canonical") {
+        return normPath(s.realDir).includes("/.agents/skills/") ? "~/.agents" : "shared";
+      }
+      if (s.scope === "standalone") return s.ownerAgent ?? "standalone";
+      if (s.scope === "external") return "external";
+      return path.basename(path.dirname(s.realDir));
+    };
+
+    const rows = candidates.map((c, idx) => {
+      const last =
+        c.kind === "broken-link"
+          ? "n/a"
+          : c.lastUsedMs
+            ? `${formatDate(c.lastUsedMs)}${c.lastUsedSource ? ` (${c.lastUsedSource})` : ""}`
+            : "never";
+      const targetNote = c.skill?.externalTarget ? " [external: unlink only]" : "";
+      return {
+        num: String(idx + 1),
+        name: c.name,
+        loc: locationLabel(c),
+        last,
+        links: String(c.linkCount),
+        size: formatBytes(c.sizeBytes),
+        reason: `${c.reasons.join(", ")}${targetNote}`,
+      };
+    });
+
+    const wNum = Math.max(2, ...rows.map((r) => r.num.length));
+    const wName = Math.min(34, Math.max(5, ...rows.map((r) => r.name.length)));
+    const wLoc = Math.max(8, ...rows.map((r) => r.loc.length));
+    const wLast = Math.max(9, ...rows.map((r) => r.last.length));
+    const wLinks = Math.max(5, ...rows.map((r) => r.links.length));
+    const wSize = Math.max(4, ...rows.map((r) => r.size.length));
+
+    lines.push(
+      `${padLeft("#", wNum)}  ${padRight("SKILL", wName)}  ${padRight("LOCATION", wLoc)}  ${padRight("LAST USED", wLast)}  ${padLeft("LINKS", wLinks)}  ${padLeft("SIZE", wSize)}  REASON`,
+    );
+    for (const r of rows) {
+      const nameCol = r.name.length > wName ? `${r.name.slice(0, wName - 1)}…` : r.name;
+      lines.push(
+        `${padLeft(r.num, wNum)}  ${padRight(nameCol, wName)}  ${padRight(r.loc, wLoc)}  ${padRight(r.last, wLast)}  ${padLeft(r.links, wLinks)}  ${padLeft(r.size, wSize)}  ${r.reason}`,
+      );
+    }
+
+    const totalLinks = candidates.reduce((s, c) => s + c.linkCount, 0);
+    const totalBytes = candidates.reduce((s, c) => s + c.sizeBytes, 0);
+    lines.push("");
+    lines.push(
+      `${candidates.length} candidate(s) (${totalLinks} link(s), ${formatBytes(totalBytes)}).` +
+        (mode === "dry-run"
+          ? " Re-run with --delete (or --delete --trash) to remove."
+          : ""),
+    );
+  }
+
+  if (opts.all && kept.length > 0) {
+    lines.push("");
+    lines.push(`Kept (${kept.length}):`);
+    for (const s of kept) {
+      const u = usageByRealDir.get(s.realDir);
+      const last = u?.lastUsedMs ? formatDate(u.lastUsedMs) : "never";
+      lines.push(`  - ${s.name} (last=${last}, links=${s.links.length}, scope=${s.scope})`);
+    }
+  }
+
+  return lines.join("\n");
+}
+
+async function defaultConfirm(message) {
+  if (!process.stdin.isTTY) return false;
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    const answer = (await rl.question(`${message} [y/N] `)).trim().toLowerCase();
+    return answer === "y" || answer === "yes";
+  } finally {
+    rl.close();
+  }
+}
+
+async function defaultPickInteractive(candidates) {
+  if (!process.stdin.isTTY) return [];
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    const answer = (
+      await rl.question("Select numbers to remove (e.g. 1,3-5 or 'all', empty to cancel): ")
+    )
+      .trim()
+      .toLowerCase();
+    if (!answer) return [];
+    if (answer === "all") return candidates;
+    const picked = new Set();
+    for (const token of answer.split(/[,\s]+/)) {
+      if (!token) continue;
+      const range = /^(\d+)-(\d+)$/.exec(token);
+      if (range) {
+        const start = Number(range[1]);
+        const end = Number(range[2]);
+        for (let n = Math.min(start, end); n <= Math.max(start, end); n++) {
+          if (n >= 1 && n <= candidates.length) picked.add(n - 1);
+        }
+      } else if (/^\d+$/.test(token)) {
+        const n = Number(token);
+        if (n >= 1 && n <= candidates.length) picked.add(n - 1);
+      }
+    }
+    return [...picked].sort((a, b) => a - b).map((idx) => candidates[idx]);
+  } finally {
+    rl.close();
+  }
+}
+
+export async function runCli(
+  argv,
+  {
+    homeDir = os.homedir(),
+    stdout = (s) => process.stdout.write(`${s}\n`),
+    stderr = (s) => process.stderr.write(`${s}\n`),
+    confirm = defaultConfirm,
+    pickInteractive = defaultPickInteractive,
+    trashFn = moveToTrash,
+  } = {},
+) {
+  let opts;
+  try {
+    opts = parseArgs(argv);
+  } catch (err) {
+    stderr(`skills-cleaner: ${err.message}`);
+    stderr("Run with --help for usage.");
+    return 2;
+  }
+
+  if (opts.help) {
+    stdout(HELP_TEXT.trimEnd());
+    return 0;
+  }
+  if (opts.version) {
+    stdout(VERSION);
+    return 0;
+  }
+
+  const nowMs = Date.now();
+  const inventory = discoverInventory({
+    homeDir,
+    extraRoots: opts.extraRoots,
+    agentFilter: opts.agentFilter,
+  });
+
+  // Scan logs covering at least the requested unused window (minimum 90d so last-used dates show nicely).
+  const scanWindowDays = Math.max(opts.unusedDays || 0, 90);
+  const logCutoffMs = nowMs - scanWindowDays * 24 * 60 * 60 * 1000;
+  const { usageByRealDir, logFilesScanned } = scanUsage(inventory.skills, {
+    homeDir,
+    cutoffMs: logCutoffMs,
+    maxLogBytes: opts.maxLogMb * 1024 * 1024,
+    noLogs: opts.noLogs,
+  });
+
+  const { candidates, kept } = selectCandidates(inventory, usageByRealDir, {
+    unusedDays: opts.unusedDays,
+    duplicates: opts.duplicates,
+    broken: opts.broken,
+    longDescChars: opts.longDescChars,
+    namePatterns: opts.namePatterns,
+    keepPatterns: opts.keepPatterns,
+    nowMs,
+  });
+
+  const mode = opts.delete ? (opts.trash ? "delete:trash" : "delete") : "dry-run";
+
+  if (!opts.delete) {
+    if (opts.json) {
+      stdout(
+        JSON.stringify(
+          {
+            mode,
+            summary: {
+              skillsDiscovered: inventory.skills.length,
+              foldersScanned: inventory.roots.length,
+              logFilesScanned,
+              candidateCount: candidates.length,
+              keptCount: kept.length,
+            },
+            candidates: candidates.map((c) => ({
+              kind: c.kind,
+              name: c.name,
+              reasons: c.reasons,
+              lastUsed: c.lastUsedMs ? new Date(c.lastUsedMs).toISOString() : null,
+              lastUsedSource: c.lastUsedSource,
+              linkCount: c.linkCount,
+              sizeBytes: c.sizeBytes,
+              path: c.kind === "broken-link" ? c.brokenLink.path : c.skill.realDir,
+              links: c.kind === "broken-link" ? [c.brokenLink.path] : c.skill.links.map((l) => l.path),
+              externalTarget: Boolean(c.skill?.externalTarget),
+            })),
+          },
+          null,
+          2,
+        ),
+      );
+    } else {
+      stdout(formatTable({ mode, inventory, logFilesScanned, candidates, kept, usageByRealDir, opts }));
+      if (opts.interactive) {
+        stderr("Note: --interactive is in dry-run mode. Pass --delete -i to remove selected items.");
+      }
+    }
+    return 0;
+  }
+
+  if (candidates.length === 0) {
+    if (opts.json) {
+      stdout(JSON.stringify({ mode, removed: null, summary: { candidateCount: 0 } }, null, 2));
+    } else {
+      stdout("No skills matched removal criteria.");
+    }
+    return 0;
+  }
+
+  if (!opts.json) {
+    stdout(formatTable({ mode, inventory, logFilesScanned, candidates, kept, usageByRealDir, opts }));
+  }
+
+  let selected = candidates;
+  if (opts.interactive) {
+    selected = await pickInteractive(candidates);
+    if (selected.length === 0) {
+      stdout("Cancelled — nothing removed.");
+      return 0;
+    }
+  }
+
+  if (!opts.yes) {
+    const actionLabel = opts.trash ? "Move to Trash" : "Permanently delete";
+    const ok = await confirm(`${actionLabel} ${selected.length} item(s)?`);
+    if (!ok) {
+      stdout("Cancelled — nothing removed.");
+      return 0;
+    }
+  }
+
+  const pruned = pruneCandidates(selected, {
+    lockfilePath: inventory.lockfilePath,
+    agentFilter: opts.agentFilter,
+    trash: opts.trash,
+    trashFn,
+  });
+
+  if (opts.json) {
+    stdout(JSON.stringify({ mode, selectedCount: selected.length, pruned }, null, 2));
+  } else {
+    stdout(
+      `Removed ${pruned.removedDirs.length} skill folder(s), unlinked ${pruned.removedLinks.length} symlink(s)` +
+        (pruned.removedLockKeys.length > 0
+          ? `, updated .skill-lock.json (-${pruned.removedLockKeys.length})`
+          : "") +
+        ".",
+    );
+    for (const ext of pruned.preservedExternalTargets) {
+      stdout(`Preserved external target (unlinked only): ${ext}`);
+    }
+    for (const warn of pruned.warnings) {
+      stderr(`Warning: ${warn}`);
+    }
+  }
+
+  return 0;
+}
+
+function isExecutedDirectly() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(path.resolve(process.argv[1]));
+  } catch {
+    return false;
+  }
+}
+
+if (isExecutedDirectly()) {
+  runCli(process.argv.slice(2)).then((code) => {
+    process.exitCode = code;
+  });
 }

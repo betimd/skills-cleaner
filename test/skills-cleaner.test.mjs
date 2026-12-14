@@ -1,18 +1,27 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import {
   discoverInventory,
+  formatTable,
   globToRegExp,
   moveToTrash,
+  parseArgs,
   parseFrontmatter,
   pruneCandidates,
+  runCli,
   scanUsage,
   selectCandidates,
 } from "../skills-cleaner.mjs";
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const CLI_MJS = path.join(REPO_ROOT, "skills-cleaner.mjs");
+const CLI_SH = path.join(REPO_ROOT, "skills-cleaner.sh");
 
 function makeTempHome() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "skills-cleaner-test-"));
@@ -421,6 +430,41 @@ test("scanUsage skips log files older than cutoffMs and respects noLogs", (t) =>
   assert.equal(resNoLogs.logFilesScanned, 0);
 });
 
+test("scanUsage ignores bulk-audit session files that read many distinct SKILL.md files", (t) => {
+  const home = makeTempHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+  const lines = [];
+  for (let i = 1; i <= 16; i++) {
+    const name = `bulk-skill-${i}`;
+    const dir = path.join(home, ".agents", "skills", name);
+    writeSkill(dir, { name });
+    const link = path.join(home, ".claude", "skills", name);
+    linkSkill(link, dir);
+    lines.push(
+      JSON.stringify({
+        timestamp: "2026-12-14T02:46:48.843Z",
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", name: "Read", input: { file_path: path.join(link, "SKILL.md") } }],
+        },
+      }),
+    );
+  }
+
+  const projDir = path.join(home, ".claude", "projects", "checkup");
+  fs.mkdirSync(projDir, { recursive: true });
+  fs.writeFileSync(path.join(projDir, "checkup.jsonl"), lines.join("\n") + "\n", "utf8");
+
+  const inv = discoverInventory({ homeDir: home });
+  const { usageByRealDir } = scanUsage(inv.skills, {
+    homeDir: home,
+    cutoffMs: Date.parse("2026-11-14T00:00:00.000Z"),
+  });
+
+  assert.ok(inv.skills.every((s) => usageByRealDir.get(s.realDir).lastUsedMs === null));
+});
+
 test("selectCandidates flags skills unused for more than unusedDays and keeps recently used or newly installed skills", (t) => {
   const home = makeTempHome();
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
@@ -786,4 +830,156 @@ test("pruneCandidates handles missing or malformed .skill-lock.json gracefully",
   assert.equal(fs.existsSync(alpha), false);
   assert.equal(fs.readFileSync(lockPath, "utf8"), "{broken json");
   assert.ok(res.warnings.some((w) => w.includes(".skill-lock.json")));
+});
+
+test("CLI dry-run lists candidates without deleting anything", (t) => {
+  const home = makeTempHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+  const oldDate = new Date("2026-01-10T00:00:00.000Z");
+  const stale = path.join(home, ".agents", "skills", "stale-one");
+  const sf = writeSkill(stale, { name: "stale-one" });
+  fs.utimesSync(sf, oldDate, oldDate);
+  fs.utimesSync(stale, oldDate, oldDate);
+  const linkPath = path.join(home, ".claude", "skills", "stale-one");
+  linkSkill(linkPath, stale);
+
+  const cmd = process.platform === "win32" ? process.execPath : CLI_SH;
+  const args = process.platform === "win32" ? [CLI_MJS, "--no-logs"] : ["--no-logs"];
+  const stdout = execFileSync(cmd, args, {
+    env: { ...process.env, HOME: home, USERPROFILE: home },
+    encoding: "utf8",
+  });
+
+  assert.match(stdout, /dry-run/i);
+  assert.match(stdout, /stale-one/);
+  assert.equal(fs.existsSync(stale), true);
+  assert.equal(fs.existsSync(linkPath), true);
+});
+
+test("CLI --json outputs valid JSON with candidates and summary", (t) => {
+  const home = makeTempHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+  const oldDate = new Date("2026-01-10T00:00:00.000Z");
+  const stale = path.join(home, ".agents", "skills", "stale-json");
+  const sf = writeSkill(stale, { name: "stale-json" });
+  fs.utimesSync(sf, oldDate, oldDate);
+  fs.utimesSync(stale, oldDate, oldDate);
+
+  const stdout = execFileSync(process.execPath, [CLI_MJS, "--json", "--no-logs"], {
+    env: { ...process.env, HOME: home, USERPROFILE: home },
+    encoding: "utf8",
+  });
+
+  const payload = JSON.parse(stdout);
+  assert.equal(payload.mode, "dry-run");
+  assert.equal(payload.summary.candidateCount, 1);
+  assert.equal(payload.candidates[0].name, "stale-json");
+});
+
+test("CLI --delete --yes removes matched candidates across all agent folders", (t) => {
+  const home = makeTempHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+  const oldDate = new Date("2026-01-10T00:00:00.000Z");
+  const stale = path.join(home, ".agents", "skills", "stale-del");
+  const sf = writeSkill(stale, { name: "stale-del" });
+  fs.utimesSync(sf, oldDate, oldDate);
+  fs.utimesSync(stale, oldDate, oldDate);
+  const claudeLink = path.join(home, ".claude", "skills", "stale-del");
+  const piLink = path.join(home, ".pi", "agent", "skills", "stale-del");
+  linkSkill(claudeLink, stale);
+  linkSkill(piLink, stale);
+
+  const stdout = execFileSync(
+    process.execPath,
+    [CLI_MJS, "--delete", "--yes", "--no-logs", "--unused", "30"],
+    {
+      env: { ...process.env, HOME: home, USERPROFILE: home },
+      encoding: "utf8",
+    },
+  );
+
+  assert.match(stdout, /removed/i);
+  assert.equal(fs.existsSync(stale), false);
+  assert.throws(() => fs.lstatSync(claudeLink));
+  assert.throws(() => fs.lstatSync(piLink));
+});
+
+test("CLI --help exits 0 and prints usage", () => {
+  const stdout = execFileSync(process.execPath, [CLI_MJS, "--help"], {
+    encoding: "utf8",
+  });
+  assert.match(stdout, /skills-cleaner/i);
+  assert.match(stdout, /--unused/);
+  assert.match(stdout, /--duplicates/);
+  assert.match(stdout, /--broken/);
+  assert.match(stdout, /--delete/);
+  assert.match(stdout, /--trash/);
+});
+
+test("runCli interactive picker and confirmation guard prevent accidental deletion", async (t) => {
+  const home = makeTempHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+  const oldDate = new Date("2026-01-10T00:00:00.000Z");
+  const aDir = path.join(home, ".agents", "skills", "pick-a");
+  const bDir = path.join(home, ".agents", "skills", "pick-b");
+  const af = writeSkill(aDir, { name: "pick-a" });
+  const bf = writeSkill(bDir, { name: "pick-b" });
+  fs.utimesSync(af, oldDate, oldDate);
+  fs.utimesSync(aDir, oldDate, oldDate);
+  fs.utimesSync(bf, oldDate, oldDate);
+  fs.utimesSync(bDir, oldDate, oldDate);
+
+  // Declining confirmation leaves both untouched.
+  const out1 = [];
+  const code1 = await runCli(["--delete", "--no-logs"], {
+    homeDir: home,
+    stdout: (s) => out1.push(s),
+    stderr: () => {},
+    confirm: async () => false,
+  });
+  assert.equal(code1, 0);
+  assert.equal(fs.existsSync(aDir), true);
+  assert.equal(fs.existsSync(bDir), true);
+
+  // Interactive picker removes only chosen item.
+  const out2 = [];
+  const code2 = await runCli(["--delete", "--interactive", "--no-logs"], {
+    homeDir: home,
+    stdout: (s) => out2.push(s),
+    stderr: () => {},
+    pickInteractive: async (list) => list.filter((c) => c.name === "pick-a"),
+    confirm: async () => true,
+  });
+  assert.equal(code2, 0);
+  assert.equal(fs.existsSync(aDir), false);
+  assert.equal(fs.existsSync(bDir), true);
+  assert.equal(typeof parseArgs, "function");
+  assert.equal(typeof formatTable, "function");
+
+  // Table output includes LOCATION column distinguishing standalone agent folders.
+  const dupHome = makeTempHome();
+  t.after(() => fs.rmSync(dupHome, { recursive: true, force: true }));
+  writeSkill(path.join(dupHome, ".claude", "skills", "same"), { name: "same" });
+  writeSkill(path.join(dupHome, ".cursor", "skills", "same"), { name: "same" });
+  const dupInv = discoverInventory({ homeDir: dupHome });
+  const { candidates: dupCands, kept: dupKept } = selectCandidates(dupInv, new Map(), {
+    unusedDays: 0,
+    duplicates: true,
+    broken: false,
+  });
+  const table = formatTable({
+    mode: "dry-run",
+    inventory: dupInv,
+    logFilesScanned: 0,
+    candidates: dupCands,
+    kept: dupKept,
+    usageByRealDir: new Map(),
+    opts: parseArgs(["--duplicates"]),
+  });
+  assert.match(table, /LOCATION/);
+  assert.match(table, /cursor/);
 });
