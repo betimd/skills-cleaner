@@ -983,3 +983,40 @@ test("runCli interactive picker and confirmation guard prevent accidental deleti
   assert.match(table, /LOCATION/);
   assert.match(table, /cursor/);
 });
+
+test("discoverInventory assigns standalone ownerAgent from containing root even when symlinked from an earlier agent", (t) => {
+  const home = makeTempHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+  const codexStandalone = path.join(home, ".codex", "skills", "shared-standalone");
+  writeSkill(codexStandalone, { name: "shared-standalone" });
+  const claudeLink = path.join(home, ".claude", "skills", "shared-standalone");
+  linkSkill(claudeLink, codexStandalone);
+
+  const inv = discoverInventory({ homeDir: home, agentFilter: ["claude"] });
+  assert.equal(inv.skills.length, 1);
+  assert.equal(inv.skills[0].ownerAgent, "codex");
+
+  const { candidates } = selectCandidates(inv, new Map(), {
+    unusedDays: 0,
+    duplicates: false,
+    broken: false,
+    namePatterns: ["shared-standalone"],
+  });
+  pruneCandidates(candidates, { lockfilePath: inv.lockfilePath, agentFilter: ["claude"] });
+
+  assert.throws(() => fs.lstatSync(claudeLink));
+  assert.equal(fs.existsSync(codexStandalone), true);
+});
+
+test("skills-cleaner.sh works when invoked via a symlink in another directory", (t) => {
+  if (process.platform === "win32") return;
+  const tmp = makeTempHome();
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const sym = path.join(tmp, "skills-cleaner-link");
+  fs.symlinkSync(CLI_SH, sym);
+
+  const stdout = execFileSync(sym, ["--version"], { encoding: "utf8" }).trim();
+  assert.equal(stdout, "0.1.0");
+});

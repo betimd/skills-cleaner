@@ -255,13 +255,20 @@ export function discoverInventory({
   const brokenLinks = [];
 
   function classifyScope(realDir) {
-    if (canonicalRealRoots.some((r) => isInsideRoot(realDir, r))) return { scope: "canonical", externalTarget: false };
-    if (agentRoots.some((r) => isInsideRoot(realDir, r.realPath))) return { scope: "standalone", externalTarget: false };
-    if (extraRootRecords.some((r) => isInsideRoot(realDir, r.realPath))) return { scope: "extra", externalTarget: false };
-    return { scope: "external", externalTarget: true };
+    if (canonicalRealRoots.some((r) => isInsideRoot(realDir, r))) {
+      return { scope: "canonical", ownerAgent: null, externalTarget: false };
+    }
+    const owningAgentRoot = agentRoots.find((r) => isInsideRoot(realDir, r.realPath));
+    if (owningAgentRoot) {
+      return { scope: "standalone", ownerAgent: owningAgentRoot.agent, externalTarget: false };
+    }
+    if (extraRootRecords.some((r) => isInsideRoot(realDir, r.realPath))) {
+      return { scope: "extra", ownerAgent: null, externalTarget: false };
+    }
+    return { scope: "external", ownerAgent: null, externalTarget: true };
   }
 
-  function registerSkill(realDir, linkInfo, ownerAgent) {
+  function registerSkill(realDir, linkInfo) {
     const skillFile = path.join(realDir, "SKILL.md");
     const skillStat = safeStat(skillFile);
     if (!skillStat?.isFile()) return;
@@ -271,7 +278,7 @@ export function discoverInventory({
       const fm = parseFrontmatter(skillFile);
       if (!fm) return;
       const dirName = path.basename(realDir);
-      const { scope, externalTarget } = classifyScope(realDir);
+      const { scope, ownerAgent, externalTarget } = classifyScope(realDir);
       const lockEntry = lockEntries[dirName] ?? lockEntries[fm.name];
       const installedAtMs = parseTimestampMs(lockEntry?.updatedAt) ?? parseTimestampMs(lockEntry?.installedAt);
       const dirStat = safeStat(realDir);
@@ -287,7 +294,7 @@ export function discoverInventory({
         realDir,
         skillFile,
         scope,
-        ownerAgent: scope === "standalone" ? ownerAgent : null,
+        ownerAgent,
         links: [],
         sizeBytes: dirSizeBytes(realDir),
         mtimeMs,
@@ -337,12 +344,11 @@ export function discoverInventory({
         registerSkill(
           realTarget,
           { agent: root.agent, path: entryPath, root: root.path },
-          root.agent,
         );
       } else if (lstat.isDirectory()) {
         const realDir = safeRealpath(entryPath);
         if (!realDir) continue;
-        registerSkill(realDir, null, root.agent);
+        registerSkill(realDir, null);
       }
     }
   }
