@@ -7,6 +7,7 @@ import path from "node:path";
 import {
   discoverInventory,
   parseFrontmatter,
+  scanUsage,
 } from "../skills-cleaner.mjs";
 
 function makeTempHome() {
@@ -150,4 +151,268 @@ test("parseFrontmatter supports folded/literal YAML block descriptions", (t) => 
   assert.equal(parsed.name, "block-skill");
   assert.equal(parsed.description, "Line one line two.");
   assert.equal(typeof parsed.bodyHash, "string");
+});
+
+test("scanUsage detects Codex function_call SKILL.md reads and history.jsonl $skill mentions", (t) => {
+  const home = makeTempHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+  const alpha = path.join(home, ".agents", "skills", "alpha");
+  const beta = path.join(home, ".agents", "skills", "beta");
+  writeSkill(alpha, { name: "alpha" });
+  writeSkill(beta, { name: "beta" });
+  linkSkill(path.join(home, ".codex", "skills", "alpha"), alpha);
+  linkSkill(path.join(home, ".codex", "skills", "beta"), beta);
+
+  const codexSessDir = path.join(home, ".codex", "sessions", "2026", "12");
+  fs.mkdirSync(codexSessDir, { recursive: true });
+  const t1 = "2026-12-10T12:00:00.000Z";
+  fs.writeFileSync(
+    path.join(codexSessDir, "rollout-1.jsonl"),
+    JSON.stringify({
+      timestamp: t1,
+      type: "response_item",
+      payload: {
+        type: "function_call",
+        name: "exec",
+        arguments: JSON.stringify({ cmd: `cat ${path.join(home, ".codex", "skills", "alpha", "SKILL.md")}` }),
+      },
+    }) + "\n",
+    "utf8",
+  );
+
+  const t2Sec = Math.floor(Date.parse("2026-12-11T15:30:00.000Z") / 1000);
+  fs.writeFileSync(
+    path.join(home, ".codex", "history.jsonl"),
+    JSON.stringify({ session_id: "s1", ts: t2Sec, text: "please run $beta on this repo" }) + "\n",
+    "utf8",
+  );
+
+  const inv = discoverInventory({ homeDir: home });
+  const { usageByRealDir, logFilesScanned } = scanUsage(inv.skills, {
+    homeDir: home,
+    cutoffMs: Date.parse("2026-11-14T00:00:00.000Z"),
+  });
+
+  const alphaSkill = inv.skills.find((s) => s.name === "alpha");
+  const betaSkill = inv.skills.find((s) => s.name === "beta");
+  assert.ok(logFilesScanned >= 2);
+  assert.equal(usageByRealDir.get(alphaSkill.realDir).lastUsedMs, Date.parse(t1));
+  assert.equal(usageByRealDir.get(alphaSkill.realDir).count, 1);
+  assert.deepEqual(usageByRealDir.get(alphaSkill.realDir).sources, ["codex"]);
+
+  assert.equal(usageByRealDir.get(betaSkill.realDir).lastUsedMs, t2Sec * 1000);
+  assert.equal(usageByRealDir.get(betaSkill.realDir).count, 1);
+  assert.deepEqual(usageByRealDir.get(betaSkill.realDir).sources, ["codex"]);
+});
+
+test("scanUsage detects Claude Code Skill tool_use, Read tool_use on SKILL.md, and history.jsonl /skill", (t) => {
+  const home = makeTempHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+  const alpha = path.join(home, ".agents", "skills", "alpha");
+  const beta = path.join(home, ".agents", "skills", "beta");
+  const gamma = path.join(home, ".agents", "skills", "gamma");
+  writeSkill(alpha, { name: "alpha" });
+  writeSkill(beta, { name: "beta" });
+  writeSkill(gamma, { name: "gamma" });
+  linkSkill(path.join(home, ".claude", "skills", "alpha"), alpha);
+  linkSkill(path.join(home, ".claude", "skills", "beta"), beta);
+  linkSkill(path.join(home, ".claude", "skills", "gamma"), gamma);
+
+  const projDir = path.join(home, ".claude", "projects", "my-proj");
+  fs.mkdirSync(projDir, { recursive: true });
+  const t1 = "2026-12-08T10:00:00.000Z";
+  const t2 = "2026-12-09T10:00:00.000Z";
+  const t3Ms = Date.parse("2026-12-12T10:00:00.000Z");
+
+  fs.writeFileSync(
+    path.join(projDir, "session-1.jsonl"),
+    [
+      JSON.stringify({
+        timestamp: t1,
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", name: "Skill", input: { skill: "alpha" } }],
+        },
+      }),
+      JSON.stringify({
+        timestamp: t2,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              name: "Read",
+              input: { file_path: path.join(home, ".claude", "skills", "beta", "SKILL.md") },
+            },
+          ],
+        },
+      }),
+    ].join("\n") + "\n",
+    "utf8",
+  );
+
+  fs.writeFileSync(
+    path.join(home, ".claude", "history.jsonl"),
+    JSON.stringify({ display: "/gamma do a sweep", timestamp: t3Ms }) + "\n",
+    "utf8",
+  );
+
+  const inv = discoverInventory({ homeDir: home });
+  const { usageByRealDir } = scanUsage(inv.skills, {
+    homeDir: home,
+    cutoffMs: Date.parse("2026-11-14T00:00:00.000Z"),
+  });
+
+  const sAlpha = inv.skills.find((s) => s.name === "alpha");
+  const sBeta = inv.skills.find((s) => s.name === "beta");
+  const sGamma = inv.skills.find((s) => s.name === "gamma");
+
+  assert.equal(usageByRealDir.get(sAlpha.realDir).lastUsedMs, Date.parse(t1));
+  assert.deepEqual(usageByRealDir.get(sAlpha.realDir).sources, ["claude"]);
+  assert.equal(usageByRealDir.get(sBeta.realDir).lastUsedMs, Date.parse(t2));
+  assert.equal(usageByRealDir.get(sGamma.realDir).lastUsedMs, t3Ms);
+});
+
+test("scanUsage detects Pi read toolCall and /skill:name user invocations", (t) => {
+  const home = makeTempHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+  const alpha = path.join(home, ".agents", "skills", "alpha");
+  const beta = path.join(home, ".agents", "skills", "beta");
+  writeSkill(alpha, { name: "alpha" });
+  writeSkill(beta, { name: "beta" });
+  linkSkill(path.join(home, ".pi", "agent", "skills", "alpha"), alpha);
+  linkSkill(path.join(home, ".pi", "agent", "skills", "beta"), beta);
+
+  const piSessDir = path.join(home, ".pi", "agent", "sessions", "--proj--");
+  fs.mkdirSync(piSessDir, { recursive: true });
+  const t1 = "2026-12-13T08:00:00.000Z";
+  const t2 = "2026-12-13T09:00:00.000Z";
+  fs.writeFileSync(
+    path.join(piSessDir, "s1.jsonl"),
+    [
+      JSON.stringify({
+        type: "message",
+        timestamp: t1,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "toolCall",
+              name: "read",
+              arguments: { path: path.join(home, ".pi", "agent", "skills", "alpha", "SKILL.md") },
+            },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: "message",
+        timestamp: t2,
+        message: {
+          role: "user",
+          content: [{ type: "text", text: "/skill:beta please run" }],
+        },
+      }),
+    ].join("\n") + "\n",
+    "utf8",
+  );
+
+  const inv = discoverInventory({ homeDir: home });
+  const { usageByRealDir } = scanUsage(inv.skills, {
+    homeDir: home,
+    cutoffMs: Date.parse("2026-11-14T00:00:00.000Z"),
+  });
+
+  const sAlpha = inv.skills.find((s) => s.name === "alpha");
+  const sBeta = inv.skills.find((s) => s.name === "beta");
+  assert.equal(usageByRealDir.get(sAlpha.realDir).lastUsedMs, Date.parse(t1));
+  assert.deepEqual(usageByRealDir.get(sAlpha.realDir).sources, ["pi"]);
+  assert.equal(usageByRealDir.get(sBeta.realDir).lastUsedMs, Date.parse(t2));
+  assert.deepEqual(usageByRealDir.get(sBeta.realDir).sources, ["pi"]);
+});
+
+test("scanUsage ignores Pi and Claude system prompts listing <available_skills>", (t) => {
+  const home = makeTempHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+  const alpha = path.join(home, ".agents", "skills", "alpha");
+  writeSkill(alpha, { name: "alpha" });
+  linkSkill(path.join(home, ".pi", "agent", "skills", "alpha"), alpha);
+  linkSkill(path.join(home, ".claude", "skills", "alpha"), alpha);
+
+  const piSessDir = path.join(home, ".pi", "agent", "sessions", "--proj--");
+  fs.mkdirSync(piSessDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(piSessDir, "sys.jsonl"),
+    JSON.stringify({
+      type: "session",
+      timestamp: "2026-12-13T10:00:00.000Z",
+      systemPrompt: `<available_skills><skill><name>alpha</name><location>${path.join(alpha, "SKILL.md")}</location></skill></available_skills>`,
+    }) + "\n",
+    "utf8",
+  );
+
+  const claudeProjDir = path.join(home, ".claude", "projects", "p1");
+  fs.mkdirSync(claudeProjDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(claudeProjDir, "sys.jsonl"),
+    JSON.stringify({
+      timestamp: "2026-12-13T10:00:00.000Z",
+      type: "system",
+      message: {
+        role: "system",
+        content: `Available skill: ${path.join(home, ".claude", "skills", "alpha", "SKILL.md")}`,
+      },
+    }) + "\n",
+    "utf8",
+  );
+
+  const inv = discoverInventory({ homeDir: home });
+  const { usageByRealDir } = scanUsage(inv.skills, {
+    homeDir: home,
+    cutoffMs: Date.parse("2026-11-14T00:00:00.000Z"),
+  });
+
+  const sAlpha = inv.skills[0];
+  assert.equal(usageByRealDir.get(sAlpha.realDir).lastUsedMs, null);
+  assert.equal(usageByRealDir.get(sAlpha.realDir).count, 0);
+});
+
+test("scanUsage skips log files older than cutoffMs and respects noLogs", (t) => {
+  const home = makeTempHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+  const alpha = path.join(home, ".agents", "skills", "alpha");
+  writeSkill(alpha, { name: "alpha" });
+  linkSkill(path.join(home, ".codex", "skills", "alpha"), alpha);
+
+  const codexSessDir = path.join(home, ".codex", "sessions", "2025", "01");
+  fs.mkdirSync(codexSessDir, { recursive: true });
+  const oldLog = path.join(codexSessDir, "old.jsonl");
+  fs.writeFileSync(
+    oldLog,
+    JSON.stringify({
+      timestamp: "2025-01-10T00:00:00.000Z",
+      type: "response_item",
+      payload: {
+        type: "function_call",
+        name: "exec",
+        arguments: JSON.stringify({ cmd: `cat ${path.join(alpha, "SKILL.md")}` }),
+      },
+    }) + "\n",
+    "utf8",
+  );
+  const oldDate = new Date("2025-01-10T00:00:00.000Z");
+  fs.utimesSync(oldLog, oldDate, oldDate);
+
+  const inv = discoverInventory({ homeDir: home });
+  const cutoff = Date.parse("2026-11-14T00:00:00.000Z");
+  const resOld = scanUsage(inv.skills, { homeDir: home, cutoffMs: cutoff });
+  assert.equal(resOld.logFilesScanned, 0);
+  assert.equal(resOld.usageByRealDir.get(inv.skills[0].realDir).lastUsedMs, null);
+
+  const resNoLogs = scanUsage(inv.skills, { homeDir: home, cutoffMs: 0, noLogs: true });
+  assert.equal(resNoLogs.logFilesScanned, 0);
 });

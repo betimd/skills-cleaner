@@ -367,3 +367,314 @@ export function discoverInventory({
     lockEntries,
   };
 }
+
+function normPath(p) {
+  return p.replace(/\\/g, "/").toLowerCase();
+}
+
+function collectRecentJsonl(rootDir, cutoffMs, maxDepth = 6) {
+  const results = [];
+  function walk(dir, depth) {
+    if (depth > maxDepth) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      const stat = safeStat(full);
+      if (!stat) continue;
+      if (entry.isDirectory()) {
+        if (depth > 0 && cutoffMs > 0 && stat.mtimeMs < cutoffMs) continue;
+        walk(full, depth + 1);
+      } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+        if (cutoffMs > 0 && stat.mtimeMs < cutoffMs) continue;
+        results.push({ path: full, mtimeMs: stat.mtimeMs, size: stat.size });
+      }
+    }
+  }
+  if (safeStat(rootDir)?.isDirectory()) walk(rootDir, 0);
+  return results;
+}
+
+function extractRecordTimestampMs(rec, fallbackMs) {
+  if (typeof rec.timestamp === "number" && Number.isFinite(rec.timestamp)) {
+    return rec.timestamp < 1e12 ? rec.timestamp * 1000 : rec.timestamp;
+  }
+  if (typeof rec.timestamp === "string") {
+    const ms = Date.parse(rec.timestamp);
+    if (Number.isFinite(ms)) return ms;
+  }
+  if (typeof rec.ts === "number" && Number.isFinite(rec.ts)) {
+    return rec.ts < 1e12 ? rec.ts * 1000 : rec.ts;
+  }
+  return fallbackMs;
+}
+
+function extractStrings(value, out = []) {
+  if (typeof value === "string") {
+    out.push(value);
+  } else if (Array.isArray(value)) {
+    for (const item of value) extractStrings(item, out);
+  } else if (value && typeof value === "object") {
+    for (const item of Object.values(value)) extractStrings(item, out);
+  }
+  return out;
+}
+
+export function scanUsage(
+  skills,
+  {
+    homeDir = os.homedir(),
+    cutoffMs = 0,
+    maxLogBytes = 300 * 1024 * 1024,
+    noLogs = false,
+  } = {},
+) {
+  const usageByRealDir = new Map();
+  const sourcesByRealDir = new Map();
+  for (const skill of skills) {
+    usageByRealDir.set(skill.realDir, { lastUsedMs: null, count: 0, sources: [] });
+    sourcesByRealDir.set(skill.realDir, new Set());
+  }
+
+  if (noLogs || skills.length === 0) {
+    return { usageByRealDir, logFilesScanned: 0 };
+  }
+
+  // Build path & alias lookup indexes.
+  const skillFileMatches = [];
+  const aliasIndex = new Map();
+  const addAlias = (alias, realDir) => {
+    const key = alias.toLowerCase();
+    if (!aliasIndex.has(key)) aliasIndex.set(key, new Set());
+    aliasIndex.get(key).add(realDir);
+  };
+
+  for (const skill of skills) {
+    const candidateFiles = new Set([
+      normPath(skill.skillFile),
+      normPath(path.join(skill.realDir, "SKILL.md")),
+    ]);
+    for (const link of skill.links) {
+      candidateFiles.add(normPath(path.join(link.path, "SKILL.md")));
+    }
+    skillFileMatches.push({ realDir: skill.realDir, files: [...candidateFiles] });
+    addAlias(skill.name, skill.realDir);
+    addAlias(skill.dirName, skill.realDir);
+  }
+
+  function recordHit(realDir, tsMs, source) {
+    const entry = usageByRealDir.get(realDir);
+    if (!entry) return;
+    entry.count += 1;
+    if (entry.lastUsedMs === null || tsMs > entry.lastUsedMs) {
+      entry.lastUsedMs = tsMs;
+    }
+    sourcesByRealDir.get(realDir).add(source);
+  }
+
+  function matchPathsInText(text, tsMs, source) {
+    if (!text || !text.includes("SKILL.md")) return;
+    const normalized = normPath(text);
+    const matched = new Set();
+    for (const item of skillFileMatches) {
+      for (const fileKey of item.files) {
+        if (normalized.includes(fileKey)) {
+          matched.add(item.realDir);
+          break;
+        }
+      }
+    }
+    // Also check extracted SKILL.md paths via realpath in case of alternate symlinks
+    for (const match of text.matchAll(/(?:^|[\s"'`=])((?:[A-Za-z]:)?(?:\/|\\)[^\s"'`]*?(?:\/|\\)SKILL\.md)\b/g)) {
+      const candidate = match[1];
+      if (!candidate) continue;
+      const real = safeRealpath(candidate);
+      if (real) {
+        const realDir = path.dirname(real);
+        if (usageByRealDir.has(realDir)) matched.add(realDir);
+      }
+    }
+    for (const realDir of matched) {
+      recordHit(realDir, tsMs, source);
+    }
+  }
+
+  function matchAlias(rawName, tsMs, source) {
+    if (!rawName) return;
+    const clean = rawName.trim().toLowerCase();
+    const candidates = [clean];
+    if (clean.includes(":")) candidates.push(clean.split(":").at(-1));
+    const hitDirs = new Set();
+    for (const c of candidates) {
+      const dirs = aliasIndex.get(c);
+      if (dirs) {
+        for (const d of dirs) hitDirs.add(d);
+      }
+    }
+    for (const realDir of hitDirs) {
+      recordHit(realDir, tsMs, source);
+    }
+  }
+
+  function matchUserMentions(text, tsMs, source, { allowLeadingSlash = false } = {}) {
+    if (!text) return;
+    for (const m of text.matchAll(/\$([A-Za-z][A-Za-z0-9_.:-]{1,80})/g)) {
+      matchAlias(m[1], tsMs, source);
+    }
+    for (const m of text.matchAll(/\/skill:([A-Za-z][A-Za-z0-9_.:-]{1,80})/gi)) {
+      matchAlias(m[1], tsMs, source);
+    }
+    for (const m of text.matchAll(/\b(?:use|using|load|invoke)\s+`?\$?([A-Za-z][A-Za-z0-9_.:-]{1,80})`?\s+skill\b/gi)) {
+      matchAlias(m[1], tsMs, source);
+    }
+    if (allowLeadingSlash) {
+      const slash = /^\s*\/([A-Za-z][A-Za-z0-9_.:-]{1,80})(?:\s|$)/.exec(text);
+      if (slash) matchAlias(slash[1], tsMs, source);
+    }
+  }
+
+  const logEntries = [];
+  const addSingleFile = (filePath, source) => {
+    const stat = safeStat(filePath);
+    if (!stat?.isFile()) return;
+    if (cutoffMs > 0 && stat.mtimeMs < cutoffMs) return;
+    logEntries.push({ path: filePath, mtimeMs: stat.mtimeMs, size: stat.size, source });
+  };
+
+  for (const f of collectRecentJsonl(path.join(homeDir, ".codex", "sessions"), cutoffMs)) {
+    logEntries.push({ ...f, source: "codex" });
+  }
+  addSingleFile(path.join(homeDir, ".codex", "history.jsonl"), "codex");
+
+  for (const f of collectRecentJsonl(path.join(homeDir, ".claude", "projects"), cutoffMs)) {
+    logEntries.push({ ...f, source: "claude" });
+  }
+  addSingleFile(path.join(homeDir, ".claude", "history.jsonl"), "claude");
+
+  for (const f of collectRecentJsonl(path.join(homeDir, ".pi", "agent", "sessions"), cutoffMs)) {
+    logEntries.push({ ...f, source: "pi" });
+  }
+
+  // Scan newest log files first within maxLogBytes cap.
+  logEntries.sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+  let consumedBytes = 0;
+  let logFilesScanned = 0;
+
+  for (const logFile of logEntries) {
+    if (logFile.size > 100 * 1024 * 1024) continue;
+    if (consumedBytes + logFile.size > maxLogBytes) break;
+    let raw;
+    try {
+      raw = fs.readFileSync(logFile.path, "utf8");
+    } catch {
+      continue;
+    }
+    consumedBytes += logFile.size;
+    logFilesScanned += 1;
+
+    const lines = raw.split(/\r?\n/);
+    for (const line of lines) {
+      if (!line) continue;
+      // Cheap pre-filter before JSON.parse to keep scanning fast on large JSONL files.
+      if (
+        !line.includes("SKILL.md") &&
+        !line.includes('"Skill"') &&
+        !line.includes("/skill:") &&
+        !line.includes("$") &&
+        !(logFile.source === "claude" && line.includes('"/')) &&
+        !line.includes("skill")
+      ) {
+        continue;
+      }
+
+      let rec;
+      try {
+        rec = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (!rec || typeof rec !== "object") continue;
+
+      const tsMs = extractRecordTimestampMs(rec, logFile.mtimeMs);
+
+      if (logFile.source === "codex") {
+        // ~/.codex/history.jsonl
+        if (typeof rec.session_id === "string" && typeof rec.text === "string" && typeof rec.ts === "number") {
+          matchUserMentions(rec.text, tsMs, "codex");
+          continue;
+        }
+        const payload = rec.payload;
+        if (!payload || typeof payload !== "object") continue;
+        if (rec.type === "response_item" && payload.type === "function_call") {
+          const argText = typeof payload.arguments === "string" ? payload.arguments : JSON.stringify(payload.arguments ?? "");
+          matchPathsInText(argText, tsMs, "codex");
+        } else if (
+          (rec.type === "event_msg" && payload.type === "user_message") ||
+          (rec.type === "response_item" && payload.type === "message" && payload.role === "user")
+        ) {
+          matchUserMentions(extractStrings(payload).join("\n"), tsMs, "codex");
+        }
+      } else if (logFile.source === "claude") {
+        // ~/.claude/history.jsonl
+        if (typeof rec.display === "string" && typeof rec.timestamp === "number") {
+          matchUserMentions(rec.display, tsMs, "claude", { allowLeadingSlash: true });
+          continue;
+        }
+        if (rec.type === "system") continue;
+        const msg = rec.message;
+        if (!msg || typeof msg !== "object" || msg.role === "system") continue;
+        const content = msg.content;
+        if (Array.isArray(content)) {
+          for (const block of content) {
+            if (!block || typeof block !== "object") continue;
+            if (block.type === "tool_use") {
+              const inp = block.input ?? {};
+              if (block.name === "Skill") {
+                matchAlias(inp.skill, tsMs, "claude");
+              } else if (block.name === "Read" || block.name === "Bash" || block.name === "read" || block.name === "bash") {
+                const text = [inp.file_path, inp.path, inp.command].filter((v) => typeof v === "string").join("\n");
+                matchPathsInText(text, tsMs, "claude");
+              }
+            } else if (msg.role === "user" && block.type === "text" && typeof block.text === "string") {
+              matchUserMentions(block.text, tsMs, "claude", { allowLeadingSlash: true });
+            }
+          }
+        } else if (msg.role === "user" && typeof content === "string") {
+          matchUserMentions(content, tsMs, "claude", { allowLeadingSlash: true });
+        }
+      } else if (logFile.source === "pi") {
+        if (rec.type !== "message") continue;
+        const msg = rec.message;
+        if (!msg || typeof msg !== "object" || msg.role === "system") continue;
+        const content = msg.content;
+        if (Array.isArray(content)) {
+          for (const block of content) {
+            if (!block || typeof block !== "object") continue;
+            if (block.type === "toolCall") {
+              const args = block.arguments ?? {};
+              if (block.name === "read" || block.name === "bash") {
+                const text = [args.path, args.command].filter((v) => typeof v === "string").join("\n");
+                matchPathsInText(text, tsMs, "pi");
+              }
+            } else if (msg.role === "user" && block.type === "text" && typeof block.text === "string") {
+              matchUserMentions(block.text, tsMs, "pi");
+            }
+          }
+        } else if (msg.role === "user" && typeof content === "string") {
+          matchUserMentions(content, tsMs, "pi");
+        }
+      }
+    }
+  }
+
+  for (const [realDir, sources] of sourcesByRealDir) {
+    usageByRealDir.get(realDir).sources = [...sources].sort();
+  }
+
+  return { usageByRealDir, logFilesScanned };
+}
