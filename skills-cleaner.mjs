@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // skills-cleaner — Betim Drenica — CTO & Co-founder, Sent.dm (https://x.com/betimdrenica) — MIT License
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -834,4 +835,187 @@ export function selectCandidates(
 
   candidates.sort((a, b) => a.name.localeCompare(b.name) || a.kind.localeCompare(b.kind));
   return { candidates, kept };
+}
+
+function removeLinkEntry(linkPath) {
+  const lstat = safeLstat(linkPath);
+  if (!lstat?.isSymbolicLink()) return false;
+  if (process.platform === "win32") {
+    fs.rmSync(linkPath, { recursive: true, force: true });
+  } else {
+    fs.unlinkSync(linkPath);
+  }
+  return true;
+}
+
+function moveDirAcrossFs(src, dest) {
+  try {
+    fs.renameSync(src, dest);
+  } catch (err) {
+    if (err && err.code === "EXDEV") {
+      fs.cpSync(src, dest, { recursive: true, verbatimSymlinks: true });
+      fs.rmSync(src, { recursive: true, force: true });
+    } else {
+      throw err;
+    }
+  }
+}
+
+function uniqueDest(dir, baseName) {
+  let dest = path.join(dir, baseName);
+  if (safeLstat(dest)) {
+    const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    dest = path.join(dir, `${baseName}-${stamp}`);
+  }
+  return dest;
+}
+
+export function moveToTrash(targetPath, platform = process.platform, homeDir = os.homedir()) {
+  if (platform === "darwin") {
+    const trashDir = path.join(homeDir, ".Trash");
+    fs.mkdirSync(trashDir, { recursive: true });
+    moveDirAcrossFs(targetPath, uniqueDest(trashDir, path.basename(targetPath)));
+    return;
+  }
+  if (platform === "win32") {
+    execFileSync(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($env:SKILLS_CLEANER_TRASH_TARGET, 'OnlyErrorDialogs', 'SendToRecycleBin')",
+      ],
+      {
+        env: { ...process.env, SKILLS_CLEANER_TRASH_TARGET: targetPath },
+        stdio: "ignore",
+      },
+    );
+    return;
+  }
+  const trashFiles = path.join(homeDir, ".local", "share", "Trash", "files");
+  const trashInfo = path.join(homeDir, ".local", "share", "Trash", "info");
+  fs.mkdirSync(trashFiles, { recursive: true });
+  fs.mkdirSync(trashInfo, { recursive: true });
+  const dest = uniqueDest(trashFiles, path.basename(targetPath));
+  const destName = path.basename(dest);
+  const deletionDate = new Date().toISOString().replace(/\.\d{3}Z$/, "");
+  fs.writeFileSync(
+    path.join(trashInfo, `${destName}.trashinfo`),
+    `[Trash Info]\nPath=${encodeURI(targetPath)}\nDeletionDate=${deletionDate}\n`,
+    "utf8",
+  );
+  moveDirAcrossFs(targetPath, dest);
+}
+
+export function pruneCandidates(
+  candidates,
+  {
+    lockfilePath = null,
+    agentFilter = [],
+    trash = false,
+    trashFn = moveToTrash,
+  } = {},
+) {
+  const filterSet = new Set(agentFilter.map((a) => a.toLowerCase()));
+  const scopedToAgents = filterSet.size > 0;
+
+  const removedLinks = [];
+  const removedDirs = [];
+  const preservedExternalTargets = [];
+  const removedLockKeys = [];
+  const warnings = [];
+  const lockKeysToRemove = new Set();
+
+  for (const candidate of candidates) {
+    if (candidate.kind === "broken-link" && candidate.brokenLink) {
+      const bl = candidate.brokenLink;
+      if (scopedToAgents && !filterSet.has(bl.agent.toLowerCase())) continue;
+      try {
+        if (removeLinkEntry(bl.path)) removedLinks.push(bl.path);
+      } catch (err) {
+        warnings.push(`Failed to remove broken symlink ${bl.path}: ${err.message}`);
+      }
+      continue;
+    }
+
+    const skill = candidate.skill;
+    if (!skill) continue;
+
+    // Remove matching symlinks/junctions first (never follows targets).
+    const linksToRemove = scopedToAgents
+      ? skill.links.filter((l) => filterSet.has(l.agent.toLowerCase()))
+      : skill.links;
+
+    for (const link of linksToRemove) {
+      try {
+        if (removeLinkEntry(link.path)) removedLinks.push(link.path);
+      } catch (err) {
+        warnings.push(`Failed to unlink ${link.path}: ${err.message}`);
+      }
+    }
+
+    if (skill.externalTarget) {
+      if (!preservedExternalTargets.includes(skill.realDir)) {
+        preservedExternalTargets.push(skill.realDir);
+      }
+      continue;
+    }
+
+    // When scoped to --agent, never delete shared canonical folders; only delete standalone dirs owned by that agent.
+    if (scopedToAgents) {
+      const ownedByFilteredAgent =
+        skill.scope === "standalone" &&
+        skill.ownerAgent &&
+        filterSet.has(skill.ownerAgent.toLowerCase());
+      if (!ownedByFilteredAgent) continue;
+    }
+
+    if (safeLstat(skill.realDir)) {
+      try {
+        if (trash) {
+          trashFn(skill.realDir);
+        } else {
+          fs.rmSync(skill.realDir, { recursive: true, force: true });
+        }
+        removedDirs.push(skill.realDir);
+        if (skill.scope === "canonical") {
+          lockKeysToRemove.add(skill.dirName);
+          lockKeysToRemove.add(skill.name);
+        }
+      } catch (err) {
+        warnings.push(`Failed to remove ${skill.realDir}: ${err.message}`);
+      }
+    }
+  }
+
+  if (lockfilePath && lockKeysToRemove.size > 0 && safeStat(lockfilePath)?.isFile()) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(lockfilePath, "utf8"));
+      if (parsed && typeof parsed.skills === "object" && parsed.skills) {
+        let changed = false;
+        for (const key of lockKeysToRemove) {
+          if (Object.prototype.hasOwnProperty.call(parsed.skills, key)) {
+            delete parsed.skills[key];
+            removedLockKeys.push(key);
+            changed = true;
+          }
+        }
+        if (changed) {
+          fs.writeFileSync(lockfilePath, `${JSON.stringify(parsed, null, 2)}\n`, "utf8");
+        }
+      }
+    } catch (err) {
+      warnings.push(`Skipped updating ${lockfilePath} (invalid JSON): ${err.message}`);
+    }
+  }
+
+  removedLockKeys.sort();
+  return {
+    removedLinks,
+    removedDirs,
+    preservedExternalTargets,
+    removedLockKeys,
+    warnings,
+  };
 }

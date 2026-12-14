@@ -7,7 +7,9 @@ import path from "node:path";
 import {
   discoverInventory,
   globToRegExp,
+  moveToTrash,
   parseFrontmatter,
+  pruneCandidates,
   scanUsage,
   selectCandidates,
 } from "../skills-cleaner.mjs";
@@ -592,4 +594,196 @@ test("selectCandidates with explicit --broken alone does not include unused skil
   assert.equal(candidates.length, 1);
   assert.equal(candidates[0].kind, "broken-link");
   assert.equal(candidates[0].name, "dead");
+});
+
+test("pruneCandidates removes all symlinks, canonical folder, and .skill-lock.json entry", (t) => {
+  const home = makeTempHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+  const alpha = path.join(home, ".agents", "skills", "alpha");
+  const beta = path.join(home, ".agents", "skills", "beta");
+  writeSkill(alpha, { name: "alpha" });
+  writeSkill(beta, { name: "beta" });
+  const claudeAlpha = path.join(home, ".claude", "skills", "alpha");
+  const codexAlpha = path.join(home, ".codex", "skills", "alpha");
+  const claudeBeta = path.join(home, ".claude", "skills", "beta");
+  linkSkill(claudeAlpha, alpha);
+  linkSkill(codexAlpha, alpha);
+  linkSkill(claudeBeta, beta);
+
+  const lockPath = path.join(home, ".agents", ".skill-lock.json");
+  fs.writeFileSync(
+    lockPath,
+    JSON.stringify({
+      version: 3,
+      skills: {
+        alpha: { installedAt: "2026-01-01T00:00:00.000Z" },
+        beta: { installedAt: "2026-01-01T00:00:00.000Z" },
+      },
+    }),
+    "utf8",
+  );
+
+  const inv = discoverInventory({ homeDir: home });
+  const { candidates } = selectCandidates(inv, new Map(), {
+    unusedDays: 0,
+    duplicates: false,
+    broken: false,
+    namePatterns: ["alpha"],
+  });
+
+  const res = pruneCandidates(candidates, { lockfilePath: inv.lockfilePath });
+
+  assert.equal(fs.existsSync(alpha), false);
+  assert.equal(fs.existsSync(claudeAlpha), false);
+  assert.equal(fs.existsSync(codexAlpha), false);
+  assert.equal(fs.existsSync(beta), true);
+  assert.equal(fs.existsSync(claudeBeta), true);
+  assert.equal(res.removedLinks.length, 2);
+  assert.equal(res.removedDirs.length, 1);
+  assert.deepEqual(res.removedLockKeys, ["alpha"]);
+
+  const updatedLock = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+  assert.equal("alpha" in updatedLock.skills, false);
+  assert.equal("beta" in updatedLock.skills, true);
+});
+
+test("pruneCandidates with agentFilter unlinks only that agent and keeps canonical dir shared with other agents", (t) => {
+  const home = makeTempHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+  const alpha = path.join(home, ".agents", "skills", "alpha");
+  writeSkill(alpha, { name: "alpha" });
+  const claudeAlpha = path.join(home, ".claude", "skills", "alpha");
+  const codexAlpha = path.join(home, ".codex", "skills", "alpha");
+  linkSkill(claudeAlpha, alpha);
+  linkSkill(codexAlpha, alpha);
+
+  const inv = discoverInventory({ homeDir: home, agentFilter: ["claude"] });
+  const { candidates } = selectCandidates(inv, new Map(), {
+    unusedDays: 0,
+    duplicates: false,
+    broken: false,
+    namePatterns: ["alpha"],
+  });
+
+  const res = pruneCandidates(candidates, { lockfilePath: inv.lockfilePath, agentFilter: ["claude"] });
+
+  assert.equal(fs.existsSync(claudeAlpha), false);
+  assert.equal(fs.existsSync(codexAlpha), true);
+  assert.equal(fs.existsSync(alpha), true);
+  assert.equal(res.removedLinks.length, 1);
+  assert.equal(res.removedDirs.length, 0);
+});
+
+test("pruneCandidates removes broken symlinks without touching sibling skills", (t) => {
+  const home = makeTempHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+  const keepDir = path.join(home, ".agents", "skills", "keep-me");
+  writeSkill(keepDir, { name: "keep-me" });
+  const keepLink = path.join(home, ".claude", "skills", "keep-me");
+  linkSkill(keepLink, keepDir);
+
+  const deadLink = path.join(home, ".claude", "skills", "dead");
+  fs.symlinkSync("../../.agents/skills/missing", deadLink, "dir");
+
+  const inv = discoverInventory({ homeDir: home });
+  const { candidates } = selectCandidates(inv, new Map(), {
+    unusedDays: 0,
+    duplicates: false,
+    broken: true,
+  });
+
+  const res = pruneCandidates(candidates, { lockfilePath: inv.lockfilePath });
+
+  assert.throws(() => fs.lstatSync(deadLink));
+  assert.equal(fs.existsSync(keepDir), true);
+  assert.equal(fs.existsSync(keepLink), true);
+  assert.deepEqual(res.removedLinks, [deadLink]);
+  assert.equal(res.removedDirs.length, 0);
+});
+
+test("pruneCandidates preserves external symlink target outside skill roots", (t) => {
+  const home = makeTempHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+  const externalDir = path.join(home, "Projects", "myrepo", "skills", "ext");
+  const externalSkill = writeSkill(externalDir, { name: "ext" });
+  const linkPath = path.join(home, ".claude", "skills", "ext");
+  linkSkill(linkPath, externalDir);
+
+  const inv = discoverInventory({ homeDir: home });
+  const { candidates } = selectCandidates(inv, new Map(), {
+    unusedDays: 0,
+    duplicates: false,
+    broken: false,
+    namePatterns: ["ext"],
+  });
+
+  const res = pruneCandidates(candidates, { lockfilePath: inv.lockfilePath });
+
+  assert.throws(() => fs.lstatSync(linkPath));
+  assert.equal(fs.existsSync(externalSkill), true);
+  assert.equal(res.removedLinks.length, 1);
+  assert.equal(res.removedDirs.length, 0);
+  assert.deepEqual(res.preservedExternalTargets, [fs.realpathSync(externalDir)]);
+});
+
+test("pruneCandidates uses trashFn when trash: true instead of deleting canonical dir", (t) => {
+  const home = makeTempHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+  const alpha = path.join(home, ".agents", "skills", "alpha");
+  writeSkill(alpha, { name: "alpha" });
+  const expectedRealAlpha = fs.realpathSync(alpha);
+  const linkPath = path.join(home, ".claude", "skills", "alpha");
+  linkSkill(linkPath, alpha);
+
+  const inv = discoverInventory({ homeDir: home });
+  const { candidates } = selectCandidates(inv, new Map(), {
+    unusedDays: 0,
+    duplicates: false,
+    broken: false,
+    namePatterns: ["alpha"],
+  });
+
+  const trashed = [];
+  const res = pruneCandidates(candidates, {
+    lockfilePath: inv.lockfilePath,
+    trash: true,
+    trashFn: (p) => {
+      trashed.push(p);
+      fs.rmSync(p, { recursive: true, force: true });
+    },
+  });
+
+  assert.equal(typeof moveToTrash, "function");
+  assert.deepEqual(trashed, [expectedRealAlpha]);
+  assert.equal(res.removedLinks.length, 1);
+  assert.equal(res.removedDirs.length, 1);
+});
+
+test("pruneCandidates handles missing or malformed .skill-lock.json gracefully", (t) => {
+  const home = makeTempHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+  const alpha = path.join(home, ".agents", "skills", "alpha");
+  writeSkill(alpha, { name: "alpha" });
+  const lockPath = path.join(home, ".agents", ".skill-lock.json");
+  fs.writeFileSync(lockPath, "{broken json", "utf8");
+
+  const inv = discoverInventory({ homeDir: home });
+  const { candidates } = selectCandidates(inv, new Map(), {
+    unusedDays: 0,
+    duplicates: false,
+    broken: false,
+    namePatterns: ["alpha"],
+  });
+
+  const res = pruneCandidates(candidates, { lockfilePath: inv.lockfilePath });
+
+  assert.equal(fs.existsSync(alpha), false);
+  assert.equal(fs.readFileSync(lockPath, "utf8"), "{broken json");
+  assert.ok(res.warnings.some((w) => w.includes(".skill-lock.json")));
 });
