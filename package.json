@@ -1,0 +1,40 @@
+{
+  "name": "skills-cleaner",
+  "version": "0.1.0",
+  "description": "Zero-dependency cross-platform CLI to audit and prune unused, duplicate, or broken AI agent skills across all agent skill folders.",
+  "type": "module",
+  "bin": {
+    "skills-cleaner": "./skills-cleaner.mjs"
+  },
+  "files": [
+    "skills-cleaner.mjs",
+    "skills-cleaner.sh",
+    "skills-cleaner.cmd",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "ai-agents",
+    "agent-skills",
+    "claude-code",
+    "codex",
+    "pi",
+    "cursor",
+    "skills",
+    "cleaner",
+    "cli"
+  ],
+  "author": "Betim Drenica — CTO & Co-founder, Sent.dm <https://x.com/betimdrenica>",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/betimd/skills-cleaner.git"
+  },
+  "homepage": "https://github.com/betimd/skills-cleaner#readme"
+}
