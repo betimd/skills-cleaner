@@ -678,3 +678,160 @@ export function scanUsage(
 
   return { usageByRealDir, logFilesScanned };
 }
+
+export function globToRegExp(pattern) {
+  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
+  return new RegExp(`^${escaped}$`, "i");
+}
+
+function keepPriority(skill) {
+  const normalized = normPath(skill.realDir);
+  if (skill.scope === "canonical" && normalized.includes("/.agents/skills/")) return 0;
+  if (skill.scope === "canonical") return 1;
+  if (skill.scope === "external") return 2;
+  if (skill.scope === "standalone") return 3;
+  return 4;
+}
+
+function pickCanonicalKeep(list) {
+  return [...list].sort((a, b) => {
+    const byPrio = keepPriority(a) - keepPriority(b);
+    if (byPrio !== 0) return byPrio;
+    if (b.links.length !== a.links.length) return b.links.length - a.links.length;
+    return a.realDir.length - b.realDir.length || a.realDir.localeCompare(b.realDir);
+  })[0];
+}
+
+function findDuplicateReasons(skills) {
+  const reasons = new Map();
+  const addReason = (realDir, reason) => {
+    if (!reasons.has(realDir)) reasons.set(realDir, []);
+    const list = reasons.get(realDir);
+    if (!list.includes(reason)) list.push(reason);
+  };
+
+  const byName = new Map();
+  const byBody = new Map();
+  for (const s of skills) {
+    const nameKey = s.name.toLowerCase();
+    if (!byName.has(nameKey)) byName.set(nameKey, []);
+    byName.get(nameKey).push(s);
+
+    if (s.bodyHash && s.bodyHash !== "811c9dc5") {
+      if (!byBody.has(s.bodyHash)) byBody.set(s.bodyHash, []);
+      byBody.get(s.bodyHash).push(s);
+    }
+  }
+
+  for (const list of byName.values()) {
+    if (list.length < 2) continue;
+    const keep = pickCanonicalKeep(list);
+    for (const s of list) {
+      if (s.realDir !== keep.realDir) {
+        addReason(s.realDir, `duplicate (${list.length} copies, keeping ${keep.scope})`);
+      }
+    }
+  }
+
+  for (const list of byBody.values()) {
+    if (list.length < 2) continue;
+    const keep = pickCanonicalKeep(list);
+    for (const s of list) {
+      if (s.realDir !== keep.realDir && !reasons.has(s.realDir)) {
+        addReason(s.realDir, `duplicate body (matches ${keep.name})`);
+      }
+    }
+  }
+
+  return reasons;
+}
+
+export function selectCandidates(
+  inventory,
+  usageByRealDir,
+  {
+    unusedDays = 30,
+    duplicates = false,
+    broken = true,
+    longDescChars = null,
+    namePatterns = [],
+    keepPatterns = [],
+    nowMs = Date.now(),
+  } = {},
+) {
+  const nameRegexes = namePatterns.map(globToRegExp);
+  const keepRegexes = keepPatterns.map(globToRegExp);
+  const matchesName = (name, dirName = name) =>
+    nameRegexes.length === 0 || nameRegexes.some((re) => re.test(name) || re.test(dirName));
+  const isKeptByPattern = (name, dirName = name) =>
+    keepRegexes.some((re) => re.test(name) || re.test(dirName));
+
+  const cutoffMs = unusedDays > 0 ? nowMs - unusedDays * 24 * 60 * 60 * 1000 : null;
+  const dupReasons = duplicates ? findDuplicateReasons(inventory.skills) : new Map();
+  const hasCriterion =
+    unusedDays > 0 || duplicates || (longDescChars !== null && longDescChars > 0);
+
+  const candidates = [];
+  const kept = [];
+
+  for (const skill of inventory.skills) {
+    const usage = usageByRealDir.get(skill.realDir) ?? { lastUsedMs: null, count: 0, sources: [] };
+    const lastUsedSource = usage.sources.length > 0 ? usage.sources.join(",") : null;
+
+    if (isKeptByPattern(skill.name, skill.dirName) || !matchesName(skill.name, skill.dirName)) {
+      kept.push(skill);
+      continue;
+    }
+
+    const reasons = [];
+    if (cutoffMs !== null) {
+      const effectiveMs = usage.lastUsedMs ?? skill.installedAtMs ?? skill.mtimeMs;
+      if (effectiveMs < cutoffMs) {
+        reasons.push(`unused (>${unusedDays}d)`);
+      }
+    }
+    if (duplicates && dupReasons.has(skill.realDir)) {
+      reasons.push(...dupReasons.get(skill.realDir));
+    }
+    if (longDescChars !== null && longDescChars > 0 && skill.descChars > longDescChars) {
+      reasons.push(`long-desc (${skill.descChars} chars)`);
+    }
+    if (!hasCriterion && nameRegexes.length > 0) {
+      reasons.push("matched --name");
+    }
+
+    if (reasons.length > 0) {
+      candidates.push({
+        kind: "skill",
+        name: skill.name,
+        reasons,
+        lastUsedMs: usage.lastUsedMs,
+        lastUsedSource,
+        linkCount: skill.links.length,
+        sizeBytes: skill.sizeBytes,
+        skill,
+      });
+    } else {
+      kept.push(skill);
+    }
+  }
+
+  if (broken) {
+    for (const bl of inventory.brokenLinks) {
+      if (isKeptByPattern(bl.name) || !matchesName(bl.name)) continue;
+      candidates.push({
+        kind: "broken-link",
+        name: bl.name,
+        reasons: [`broken symlink (${bl.agent})`],
+        lastUsedMs: null,
+        lastUsedSource: null,
+        linkCount: 1,
+        sizeBytes: 0,
+        brokenLink: bl,
+      });
+    }
+  }
+
+  candidates.sort((a, b) => a.name.localeCompare(b.name) || a.kind.localeCompare(b.kind));
+  return { candidates, kept };
+}

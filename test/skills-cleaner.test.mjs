@@ -6,8 +6,10 @@ import path from "node:path";
 
 import {
   discoverInventory,
+  globToRegExp,
   parseFrontmatter,
   scanUsage,
+  selectCandidates,
 } from "../skills-cleaner.mjs";
 
 function makeTempHome() {
@@ -415,4 +417,179 @@ test("scanUsage skips log files older than cutoffMs and respects noLogs", (t) =>
 
   const resNoLogs = scanUsage(inv.skills, { homeDir: home, cutoffMs: 0, noLogs: true });
   assert.equal(resNoLogs.logFilesScanned, 0);
+});
+
+test("selectCandidates flags skills unused for more than unusedDays and keeps recently used or newly installed skills", (t) => {
+  const home = makeTempHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+  const nowMs = Date.parse("2026-12-14T00:00:00.000Z");
+  const oldDate = new Date("2026-09-01T00:00:00.000Z");
+  const freshDate = new Date("2026-12-10T00:00:00.000Z");
+
+  const staleDir = path.join(home, ".agents", "skills", "stale-skill");
+  const activeDir = path.join(home, ".agents", "skills", "active-skill");
+  const freshDir = path.join(home, ".agents", "skills", "fresh-skill");
+  const staleFile = writeSkill(staleDir, { name: "stale-skill" });
+  const activeFile = writeSkill(activeDir, { name: "active-skill" });
+  const freshFile = writeSkill(freshDir, { name: "fresh-skill" });
+
+  fs.utimesSync(staleFile, oldDate, oldDate);
+  fs.utimesSync(staleDir, oldDate, oldDate);
+  fs.utimesSync(activeFile, oldDate, oldDate);
+  fs.utimesSync(activeDir, oldDate, oldDate);
+  fs.utimesSync(freshFile, freshDate, freshDate);
+  fs.utimesSync(freshDir, freshDate, freshDate);
+
+  const inv = discoverInventory({ homeDir: home });
+  const activeSkill = inv.skills.find((s) => s.name === "active-skill");
+  const usageByRealDir = new Map(
+    inv.skills.map((s) => [
+      s.realDir,
+      s.realDir === activeSkill.realDir
+        ? { lastUsedMs: Date.parse("2026-12-12T00:00:00.000Z"), count: 2, sources: ["claude"] }
+        : { lastUsedMs: null, count: 0, sources: [] },
+    ]),
+  );
+
+  const { candidates, kept } = selectCandidates(inv, usageByRealDir, {
+    unusedDays: 30,
+    duplicates: false,
+    broken: true,
+    longDescChars: null,
+    namePatterns: [],
+    keepPatterns: [],
+    nowMs,
+  });
+
+  assert.deepEqual(
+    candidates.map((c) => c.name),
+    ["stale-skill"],
+  );
+  assert.ok(candidates[0].reasons.some((r) => r.includes("unused")));
+  assert.deepEqual(
+    kept.map((k) => k.name).sort(),
+    ["active-skill", "fresh-skill"],
+  );
+});
+
+test("selectCandidates --duplicates picks redundant standalone copies and keeps canonical copy", (t) => {
+  const home = makeTempHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+  const canon = path.join(home, ".agents", "skills", "foo");
+  writeSkill(canon, { name: "foo", body: "Canonical body content" });
+  linkSkill(path.join(home, ".claude", "skills", "foo"), canon);
+  linkSkill(path.join(home, ".codex", "skills", "foo"), canon);
+
+  // Standalone duplicate copy in cursor
+  const standaloneDup = path.join(home, ".cursor", "skills", "foo");
+  writeSkill(standaloneDup, { name: "foo", body: "Canonical body content" });
+
+  // Distinct name but identical body hash
+  const aliasDup = path.join(home, ".gemini", "skills", "foo-copy");
+  writeSkill(aliasDup, { name: "foo-copy", body: "Canonical body content" });
+
+  const inv = discoverInventory({ homeDir: home });
+  const usageByRealDir = new Map(
+    inv.skills.map((s) => [s.realDir, { lastUsedMs: null, count: 0, sources: [] }]),
+  );
+
+  const { candidates, kept } = selectCandidates(inv, usageByRealDir, {
+    unusedDays: 0,
+    duplicates: true,
+    broken: false,
+    longDescChars: null,
+    namePatterns: [],
+    keepPatterns: [],
+  });
+
+  assert.equal(kept.length, 1);
+  assert.equal(kept[0].scope, "canonical");
+  assert.equal(candidates.length, 2);
+  assert.deepEqual(
+    candidates.map((c) => c.skill.realDir).sort(),
+    [fs.realpathSync(standaloneDup), fs.realpathSync(aliasDup)].sort(),
+  );
+  assert.ok(candidates.every((c) => c.reasons.some((r) => r.includes("duplicate"))));
+});
+
+test("selectCandidates respects --keep, --name, --broken, and --long-desc", (t) => {
+  const home = makeTempHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+  const nowMs = Date.parse("2026-12-14T00:00:00.000Z");
+  const oldDate = new Date("2026-08-01T00:00:00.000Z");
+
+  const codeDir = path.join(home, ".agents", "skills", "code-review");
+  const mktDir = path.join(home, ".agents", "skills", "marketing-ideas");
+  const f1 = writeSkill(codeDir, { name: "code-review", description: "Short." });
+  const f2 = writeSkill(mktDir, { name: "marketing-ideas", description: "A".repeat(250) });
+  fs.utimesSync(f1, oldDate, oldDate);
+  fs.utimesSync(codeDir, oldDate, oldDate);
+  fs.utimesSync(f2, oldDate, oldDate);
+  fs.utimesSync(mktDir, oldDate, oldDate);
+
+  const deadLink = path.join(home, ".claude", "skills", "marketing-dead");
+  fs.mkdirSync(path.dirname(deadLink), { recursive: true });
+  fs.symlinkSync("../../.agents/skills/nope", deadLink, "dir");
+
+  const inv = discoverInventory({ homeDir: home });
+  const usageByRealDir = new Map(
+    inv.skills.map((s) => [s.realDir, { lastUsedMs: null, count: 0, sources: [] }]),
+  );
+
+  assert.equal(globToRegExp("code-*").test("code-review"), true);
+  assert.equal(globToRegExp("code-*").test("marketing-ideas"), false);
+
+  const { candidates } = selectCandidates(inv, usageByRealDir, {
+    unusedDays: 30,
+    duplicates: false,
+    broken: true,
+    longDescChars: 200,
+    namePatterns: ["marketing-*"],
+    keepPatterns: ["code-*"],
+    nowMs,
+  });
+
+  assert.deepEqual(
+    candidates.map((c) => `${c.kind}:${c.name}`).sort(),
+    ["broken-link:marketing-dead", "skill:marketing-ideas"],
+  );
+  const mkt = candidates.find((c) => c.name === "marketing-ideas");
+  assert.ok(mkt.reasons.some((r) => r.includes("unused")));
+  assert.ok(mkt.reasons.some((r) => r.includes("long-desc")));
+});
+
+test("selectCandidates with explicit --broken alone does not include unused skills", (t) => {
+  const home = makeTempHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+  const oldDate = new Date("2026-01-01T00:00:00.000Z");
+  const staleDir = path.join(home, ".agents", "skills", "stale");
+  const f = writeSkill(staleDir, { name: "stale" });
+  fs.utimesSync(f, oldDate, oldDate);
+  fs.utimesSync(staleDir, oldDate, oldDate);
+
+  const deadLink = path.join(home, ".claude", "skills", "dead");
+  fs.mkdirSync(path.dirname(deadLink), { recursive: true });
+  fs.symlinkSync("../../.agents/skills/nope", deadLink, "dir");
+
+  const inv = discoverInventory({ homeDir: home });
+  const usageByRealDir = new Map(
+    inv.skills.map((s) => [s.realDir, { lastUsedMs: null, count: 0, sources: [] }]),
+  );
+
+  const { candidates } = selectCandidates(inv, usageByRealDir, {
+    unusedDays: 0,
+    duplicates: false,
+    broken: true,
+    longDescChars: null,
+    namePatterns: [],
+    keepPatterns: [],
+  });
+
+  assert.equal(candidates.length, 1);
+  assert.equal(candidates[0].kind, "broken-link");
+  assert.equal(candidates[0].name, "dead");
 });
